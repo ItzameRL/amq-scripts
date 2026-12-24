@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         AMQ Song Artist Mode v3
 // @namespace    https://github.com/ItzameRL
-// @version      3.0.0
+// @version      3.1.0
 // @description  Makes you able to play song/artist with other people who have this script installed. Includes dropdown (with auto-update) and scoretable.
 // @author       ItzameRL forked from (4Lajf (forked from Zolhungaj))
 // @match        https://*.animemusicquiz.com/*
 // @grant        none
-// @downloadURL  https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist.user.js
-// @updateURL    https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist.user.js
+// @downloadURL  https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist/amqBetterSongArtist.user.js
+// @updateURL    https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist/amqBetterSongArtist.user.js
 // @require      https://github.com/amq-script-project/AMQ-Scripts/raw/master/gameplay/simpleLogger.js
 // @require      https://raw.githubusercontent.com/TheJoseph98/AMQ-Scripts/master/common/amqScriptInfo.js
 // @copyright    MIT license
@@ -24,7 +24,7 @@ let sendTeamMessages = true;
 let localOnly = false;
 
 /* The rest of the script */
-const SCRIPT_VERSION = "3.0.0";
+const SCRIPT_VERSION = "3.1.0";
 const SETTINGS_STORAGE_KEY = "SASettings";
 const CACHE_TTL_MS = 86_400_000; // 24 hours
 const ARTIST_DELIMITER = "||";
@@ -405,79 +405,88 @@ function copySubtreeIdStyles(origRoot, cloneRoot, skipEl) {
 }
 
 function buildSaScoreboardShell(origContainerEl, entriesContainerEl) {
-    const shell = origContainerEl.cloneNode(true);
-    const entriesPath = getNodePath(origContainerEl, entriesContainerEl);
-    let saEntriesEl = followNodePath(shell, entriesPath);
-
-    // Copy #id-scoped styles before stripping IDs or removing cloned nodes
-    copySubtreeIdStyles(origContainerEl, shell, saEntriesEl);
-
-    shell.querySelectorAll(".tooltip, .popover").forEach((el) => el.remove());
-
-    if (!saEntriesEl || saEntriesEl === shell) {
-        // Fallback when player rows sit directly inside the card container
-        shell.querySelectorAll(".qpsPlayerName").forEach((nameEl) => {
-            let row = nameEl;
-            while (row.parentElement && row.parentElement !== shell) {
-                row = row.parentElement;
-            }
-            if (row.parentElement === shell) {
-                row.remove();
-            }
-        });
-        saEntriesEl = document.createElement("div");
-        shell.appendChild(saEntriesEl);
-    } else {
-        const entriesCs = copyComputedStyles(entriesContainerEl, saEntriesEl, ENTRIES_STYLE_PROPS);
-        if (entriesCs.maxHeight && entriesCs.maxHeight !== "none") {
-            saEntriesEl.style.maxHeight = entriesCs.maxHeight;
-        }
-        saEntriesEl.innerHTML = "";
-    }
-
-    // Clear all duplicate IDs before assigning S/A IDs
-    shell.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
+    const shell = document.createElement("div");
     shell.id = SA_SCOREBOARD_ID;
-    shell.classList.add("sa-scoreboard-container");
-    saEntriesEl.id = SA_SCOREBOARD_ENTRIES_ID;
-    saEntriesEl.classList.add("sa-scoreboard-entries");
-
-    // Rename "Standings" -> "S/A Standings"
-    const walker = document.createTreeWalker(shell, NodeFilter.SHOW_TEXT);
-    let textNode;
-    let renamed = false;
-    while ((textNode = walker.nextNode())) {
-        if (textNode.textContent?.trim().toLowerCase() === "standings") {
-            textNode.textContent = textNode.textContent.replace(/standings/i, "S/A Standings");
-            let headerEl = textNode.parentElement;
-            while (headerEl && headerEl !== shell && window.getComputedStyle(headerEl).display === "inline") {
-                headerEl = headerEl.parentElement;
-            }
-            if (headerEl && headerEl !== shell) {
-                headerEl.dataset.saHeader = "1";
-            }
-            renamed = true;
-            break;
-        }
-    }
-    if (!renamed) {
-        const header = document.createElement("div");
-        header.className = "sa-scoreboard-fallback-header";
-        header.dataset.saHeader = "1";
-        header.textContent = "S/A Standings";
-        shell.insertBefore(header, shell.firstChild);
-    }
+    shell.className = "sa-scoreboard-container";
 
     const shellCs = copyComputedStyles(origContainerEl, shell, SHELL_STYLE_PROPS);
     if (shellCs.maxHeight && shellCs.maxHeight !== "none") {
         shell.style.maxHeight = shellCs.maxHeight;
     }
+    shell.style.display = "flex";
+    shell.style.flexDirection = "column";
+    shell.style.height = "auto";
+    shell.style.minHeight = "0";
+    shell.style.boxSizing = "border-box";
 
+    // Find and clone ONLY the header element (no team wrappers or intermediate entry containers)
+    let origHeaderEl = null;
+    const walker = document.createTreeWalker(origContainerEl, NodeFilter.SHOW_TEXT);
+    let textNode;
+    while ((textNode = walker.nextNode())) {
+        if (textNode.textContent?.trim().toLowerCase() === "standings") {
+            let candidate = textNode.parentElement;
+            while (
+                candidate &&
+                candidate !== origContainerEl &&
+                window.getComputedStyle(candidate).display === "inline"
+            ) {
+                candidate = candidate.parentElement;
+            }
+            if (candidate && candidate !== origContainerEl) {
+                origHeaderEl = candidate;
+            }
+            break;
+        }
+    }
+
+    if (origHeaderEl) {
+        const headerClone = origHeaderEl.cloneNode(true);
+        copySubtreeIdStyles(origHeaderEl, headerClone, null);
+        copyComputedStyles(origHeaderEl, headerClone, SUBTREE_STYLE_PROPS);
+        headerClone.style.flexShrink = "0";
+        headerClone.removeAttribute("id");
+        headerClone.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
+        clearStyleProps(headerClone, ["top", "right", "bottom", "left", "height"]);
+        headerClone.style.position = "static";
+        headerClone.style.transform = "none";
+        headerClone.dataset.saHeader = "1";
+
+        const headerWalker = document.createTreeWalker(headerClone, NodeFilter.SHOW_TEXT);
+        let hNode;
+        while ((hNode = headerWalker.nextNode())) {
+            if (hNode.textContent?.trim().toLowerCase() === "standings") {
+                hNode.textContent = hNode.textContent.replace(/standings/i, "S/A Standings");
+                break;
+            }
+        }
+        shell.appendChild(headerClone);
+    } else {
+        const header = document.createElement("div");
+        header.className = "sa-scoreboard-fallback-header";
+        header.dataset.saHeader = "1";
+        header.textContent = "S/A Standings";
+        shell.appendChild(header);
+    }
+
+    const saEntriesEl = document.createElement("div");
+    saEntriesEl.id = SA_SCOREBOARD_ENTRIES_ID;
+    saEntriesEl.className = "sa-scoreboard-entries";
+    const entriesCs = copyComputedStyles(entriesContainerEl, saEntriesEl, ENTRIES_STYLE_PROPS);
+    const shellPadBottom = Number.parseFloat(shellCs.paddingBottom) || 0;
+    const entriesPadBottom = Number.parseFloat(entriesCs.paddingBottom) || 0;
+    if (shellPadBottom + entriesPadBottom < 4) {
+        saEntriesEl.style.paddingBottom = "6px";
+    }
+    if (entriesCs.maxHeight && entriesCs.maxHeight !== "none") {
+        saEntriesEl.style.maxHeight = entriesCs.maxHeight;
+    }
     saEntriesEl.style.display = "flex";
     saEntriesEl.style.flexDirection = "column";
     saEntriesEl.style.position = "relative";
     saEntriesEl.style.height = "auto";
     saEntriesEl.style.minHeight = "0";
+    shell.appendChild(saEntriesEl);
 
     return shell;
 }
@@ -564,11 +573,25 @@ function buildSaScoreboardRow({ entry, origEntryEl, name }) {
     rowClone.classList.remove(...ROUND_STATE_CLASSES);
     clonedNameEl?.classList.remove(...ROUND_STATE_CLASSES);
 
-    // Copy row & cell typography/spacing while clearing AMQ's absolute/transform row sorting
+    // Copy row & cell typography/spacing while unconditionally neutralizing positioning/sorting rules
     const origEntryCs = copyComputedStyles(origEntryEl, rowClone, ROW_STYLE_PROPS);
-    clearStyleProps(rowClone, ["top", "bottom", "left", "right", "transform", "order"]);
-    if (origEntryCs.position === "absolute") {
-        rowClone.style.position = "relative";
+    clearStyleProps(rowClone, ["top", "right", "bottom", "left", "inset", "transform", "translate", "order"]);
+    rowClone.style.position = "relative";
+    rowClone.style.inset = "auto";
+    rowClone.style.top = "auto";
+    rowClone.style.right = "auto";
+    rowClone.style.bottom = "auto";
+    rowClone.style.left = "auto";
+    rowClone.style.transform = "none";
+    rowClone.style.translate = "none";
+    rowClone.style.float = "none";
+    rowClone.style.height = "auto";
+    rowClone.style.width = "auto";
+    rowClone.style.flexShrink = "0";
+    rowClone.style.boxSizing = "border-box";
+    if (origEntryCs.display === "inline") {
+        rowClone.style.display = "flex";
+        rowClone.style.alignItems = "center";
     }
     if (origEntryCs.height && origEntryCs.height !== "auto") {
         rowClone.style.minHeight = origEntryCs.height;
@@ -659,43 +682,52 @@ function positionSaScoreboard() {
         return;
     }
 
-    saContainer.style.display = origCs.display;
+    saContainer.style.display = "flex";
     saContainer.style.boxSizing = "border-box";
     saContainer.style.height = "auto";
     saContainer.style.width = `${Math.round(origRect.width)}px`;
+    saContainer.style.right = "auto";
+    saContainer.style.bottom = "auto";
+    saContainer.style.transform = "none";
+    saContainer.style.translate = "none";
+    saContainer.style.float = "none";
+    saContainer.style.marginTop = "0";
+    saContainer.style.marginRight = "0";
+    saContainer.style.marginBottom = "0";
+    saContainer.style.marginLeft = "0";
 
-    const parentEl = origContainerEl.parentElement;
-    const parentCs = parentEl ? window.getComputedStyle(parentEl) : null;
-    const isPositioned = origCs.position === "absolute" || origCs.position === "fixed";
-    const inHorizontalFlex =
-        parentCs && parentCs.display.includes("flex") && parentCs.flexDirection.startsWith("row");
+    const targetTop = origRect.bottom + SA_SCOREBOARD_GAP_PX;
+    const targetLeft = origRect.left;
 
-    if (isPositioned || inHorizontalFlex) {
-        if (origCs.position === "fixed") {
-            saContainer.style.position = "fixed";
-            saContainer.style.top = `${Math.round(origRect.bottom + SA_SCOREBOARD_GAP_PX)}px`;
-            saContainer.style.left = `${Math.round(origRect.left)}px`;
-        } else {
-            saContainer.style.position = "absolute";
-            const refEl = saContainer.offsetParent || parentEl || document.body;
-            const refRect = refEl.getBoundingClientRect();
-            const refCs = window.getComputedStyle(refEl);
-            const refTop = refRect.top + (Number.parseFloat(refCs.borderTopWidth) || 0);
-            const refLeft = refRect.left + (Number.parseFloat(refCs.borderLeftWidth) || 0);
-
-            saContainer.style.top = `${Math.round(origRect.bottom - refTop + refEl.scrollTop + SA_SCOREBOARD_GAP_PX)}px`;
-            saContainer.style.left = `${Math.round(origRect.left - refLeft + refEl.scrollLeft)}px`;
-        }
-        saContainer.style.right = "auto";
-        saContainer.style.bottom = "auto";
-        saContainer.style.marginTop = "0";
-        saContainer.style.marginLeft = "0";
+    if (origCs.position === "fixed") {
+        saContainer.style.position = "fixed";
+        saContainer.style.top = `${Math.round(targetTop)}px`;
+        saContainer.style.left = `${Math.round(targetLeft)}px`;
     } else {
-        saContainer.style.position = origCs.position === "sticky" ? "relative" : origCs.position;
-        clearStyleProps(saContainer, ["top", "left", "right", "bottom"]);
-        saContainer.style.marginTop = `${SA_SCOREBOARD_GAP_PX}px`;
-        saContainer.style.marginLeft = origCs.marginLeft;
-        saContainer.style.marginRight = origCs.marginRight;
+        saContainer.style.position = "absolute";
+        const refEl = saContainer.offsetParent || origContainerEl.parentElement || document.body;
+        const refRect = refEl.getBoundingClientRect();
+        const refCs = window.getComputedStyle(refEl);
+        const refTop = refRect.top + (Number.parseFloat(refCs.borderTopWidth) || 0);
+        const refLeft = refRect.left + (Number.parseFloat(refCs.borderLeftWidth) || 0);
+
+        saContainer.style.top = `${Math.round(targetTop - refTop + refEl.scrollTop)}px`;
+        saContainer.style.left = `${Math.round(targetLeft - refLeft + refEl.scrollLeft)}px`;
+    }
+
+    // Cancel out any remaining offset from transformed/scaled ancestors or containing-block quirks
+    const saRect = saContainer.getBoundingClientRect();
+    const dx = targetLeft - saRect.left;
+    const dy = targetTop - saRect.top;
+    if (Math.abs(dx) > 0.5) {
+        const curLeft = Number.parseFloat(saContainer.style.left) || 0;
+        const scaleX = saContainer.offsetWidth > 0 ? saRect.width / saContainer.offsetWidth : 1;
+        saContainer.style.left = `${Math.round(curLeft + dx / (scaleX || 1))}px`;
+    }
+    if (Math.abs(dy) > 0.5) {
+        const curTop = Number.parseFloat(saContainer.style.top) || 0;
+        const scaleY = saContainer.offsetHeight > 0 ? saRect.height / saContainer.offsetHeight : 1;
+        saContainer.style.top = `${Math.round(curTop + dy / (scaleY || 1))}px`;
     }
 
     // Slightly scale "S/A Standings" down only if the card is too narrow to keep it on one line
@@ -1297,6 +1329,9 @@ class SongArtistMode {
     #teamHeader = "t";
     #hashHeader = "h";
     #pointsHeader = "ps";
+    #clearHeader = "c";
+    #songSubmitSeq = 0;
+    #artistSubmitSeq = 0;
     #playerHashesSong = new Map();
     #playerHashesArtist = new Map();
     #playerHashesSongLocked = new Map();
@@ -1667,20 +1702,119 @@ class SongArtistMode {
             return;
         }
         el.style.display = "flex";
-        const addPart = (labelText, valueText) => {
-            const span = document.createElement("span");
-            span.className = "sa-submitted-part";
-            const label = document.createElement("b");
-            label.textContent = labelText;
-            span.append(label, document.createTextNode(valueText));
-            el.appendChild(span);
+
+        const makeRemoveBtn = (label, onClick) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sa-remove-btn";
+            btn.title = label;
+            btn.setAttribute("aria-label", label);
+            btn.textContent = "×";
+            // Keep focus in the input box if the player is typing a replacement
+            btn.addEventListener("mousedown", (e) => e.preventDefault());
+            btn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                onClick();
+            });
+            return btn;
         };
+
+        const makeChip = (text, removeLabel, onRemove) => {
+            const chip = document.createElement("span");
+            chip.className = "sa-submitted-chip";
+            chip.appendChild(document.createTextNode(text));
+            if (!this.#answersLocked) {
+                chip.appendChild(makeRemoveBtn(removeLabel, onRemove));
+            }
+            return chip;
+        };
+
         if (hasSong) {
-            addPart("Song: ", this.#currentSong);
+            const part = document.createElement("span");
+            part.className = "sa-submitted-part";
+            const label = document.createElement("b");
+            label.textContent = "Song:";
+            part.append(label, makeChip(this.#currentSong, `Remove song "${this.#currentSong}"`, this.#removeSong));
+            el.appendChild(part);
         }
+
         if (hasArtists) {
-            addPart(currentArtist.length > 1 ? "Artists: " : "Artist: ", currentArtist.join(", "));
+            const part = document.createElement("span");
+            part.className = "sa-submitted-part";
+            const label = document.createElement("b");
+            label.textContent = currentArtist.length > 1 ? "Artists:" : "Artist:";
+            part.appendChild(label);
+            currentArtist.forEach((artistName, index) => {
+                part.appendChild(
+                    makeChip(artistName, `Remove artist "${artistName}"`, () => this.#removeArtist(index))
+                );
+            });
+            el.appendChild(part);
         }
+    };
+
+    #removeSong = () => {
+        if (!enableScript || this.#answersLocked || this.#currentSong === "") {
+            return;
+        }
+        const removedSong = this.#currentSong;
+        this.#currentSong = "";
+        this.#songSubmitSeq++;
+        this.#playerHashesSong.delete(window.selfName);
+        this.#playerAnswersSong.delete(window.selfName);
+        this.#showSong(window.selfName, "");
+
+        // Prevent #autoSubmit from re-submitting the song you just removed
+        if (this.#songField && this.#songField.value.trim() === removedSong) {
+            this.#songField.value = "";
+            this.#closeSongDropdown?.();
+        }
+
+        if (!localOnly) {
+            this.#sendMessage(this.#signature + this.#clearHeader + this.#songHeader, false);
+        }
+        this.#logger.debug("Removed song", removedSong);
+        this.#updateSubmittedDisplay();
+    };
+
+    #removeArtist = (index) => {
+        if (!enableScript || this.#answersLocked || index < 0 || index >= currentArtist.length) {
+            return;
+        }
+        const [removedArtist] = currentArtist.splice(index, 1);
+        this.#artistSubmitSeq++;
+        this.#playerAnswersArtist.delete(window.selfName);
+
+        if (currentArtist.length === 0) {
+            this.#playerHashesArtist.delete(window.selfName);
+            this.#showArtist(window.selfName, "");
+            if (!localOnly) {
+                this.#sendMessage(this.#signature + this.#clearHeader + this.#artistHeader, false);
+            }
+        } else {
+            const maxArtistLen = MAX_CHAT_LENGTH - this.#answerRevealHeader(this.#artistHeader).length;
+            const { fitted } = this.#fitArtistsWithinLimit(currentArtist, maxArtistLen);
+            if (fitted.length > 0) {
+                const encoded = this.#encodeArtists(fitted);
+                if (localOnly) {
+                    this.#playerHashesArtist.set(window.selfName, "local");
+                    this.#playerAnswersArtist.set(window.selfName, encoded);
+                } else {
+                    // Re-hash the remaining artist(s) so reveal verification still passes
+                    this.#submit(this.#hashHeader + this.#artistHeader, encoded);
+                    this.#teamSubmit(this.#teamHeader + this.#artistHeader, encoded, this.#artistSubmitSeq);
+                }
+            } else {
+                this.#playerHashesArtist.delete(window.selfName);
+                this.#showArtist(window.selfName, "");
+                if (!localOnly) {
+                    this.#sendMessage(this.#signature + this.#clearHeader + this.#artistHeader, false);
+                }
+            }
+        }
+
+        this.#logger.debug("Removed artist", removedArtist);
+        this.#updateSubmittedDisplay();
     };
 
     #setupPlayers = async ({ players } = {}) => {
@@ -2449,6 +2583,12 @@ class SongArtistMode {
             case this.#pointsHeader:
                 this.#handlePointsChunk(sender, content);
                 break;
+            case this.#clearHeader + this.#songHeader:
+                this.#handleClearSong(sender);
+                break;
+            case this.#clearHeader + this.#artistHeader:
+                this.#handleClearArtist(sender);
+                break;
         }
     };
 
@@ -2569,6 +2709,24 @@ class SongArtistMode {
     #handleTeamRevealArtist = (sender, content) => {
         this.#handleReveal(sender, content, this.#playerHashesArtist, this.#playerAnswersArtist);
         this.#showArtist(sender, this.#playerAnswersArtist.get(sender));
+    };
+
+    #handleClearSong = (sender) => {
+        if (!sender || this.#answersLocked) {
+            return;
+        }
+        this.#playerHashesSong.delete(sender);
+        this.#playerAnswersSong.delete(sender);
+        this.#showSong(sender, "");
+    };
+
+    #handleClearArtist = (sender) => {
+        if (!sender || this.#answersLocked) {
+            return;
+        }
+        this.#playerHashesArtist.delete(sender);
+        this.#playerAnswersArtist.delete(sender);
+        this.#showArtist(sender, "");
     };
 
     #handleReveal = (sender, content, hashMap, answerMap) => {
@@ -2700,35 +2858,70 @@ class SongArtistMode {
             if (!rawAnswer) {
                 return false;
             }
-            // 1. Direct full-string match against AMQ songInfo.artist
-            if (this.#matchesPrepared(this.#prepareMatch(rawAnswer, true), expectedFull, true)) {
+            const hasMultipleSubmissions = rawAnswer.includes(ARTIST_DELIMITER);
+
+            // 1. Direct full-string match only for single submissions (so "A||B" can't strip "||" and match "AB")
+            if (
+                !hasMultipleSubmissions &&
+                this.#matchesPrepared(this.#prepareMatch(rawAnswer, true), expectedFull, true)
+            ) {
                 return true;
             }
             if (expectedParts.length === 0) {
                 return false;
             }
-            // 2. Split both separate submissions ("||") and inline separators; extra submitted items are allowed
-            const submittedEntries = rawAnswer.includes(ARTIST_DELIMITER)
+
+            // 2. Split each submission and require an exact 1-to-1 count with no empty/separator-only extras
+            const submittedEntries = hasMultipleSubmissions
                 ? rawAnswer.split(ARTIST_DELIMITER)
                 : [rawAnswer];
-            const submittedParts = submittedEntries
-                .flatMap(splitArtistParts)
-                .map((part) => this.#prepareMatch(part, true))
-                .filter(Boolean);
-            if (submittedParts.length < expectedParts.length) {
-                return false;
-            }
-            const usedSubmitted = new Set();
-            return expectedParts.every((exp) => {
-                const matchIdx = submittedParts.findIndex(
-                    (sub, idx) => !usedSubmitted.has(idx) && this.#matchesPrepared(sub, exp, true)
-                );
-                if (matchIdx === -1) {
+            const submittedParts = [];
+            for (const entry of submittedEntries) {
+                const parts = splitArtistParts(entry);
+                if (parts.length === 0) {
                     return false;
                 }
-                usedSubmitted.add(matchIdx);
-                return true;
-            });
+                for (const part of parts) {
+                    const prepared = this.#prepareMatch(part, true);
+                    if (!prepared) {
+                        return false;
+                    }
+                    submittedParts.push(prepared);
+                }
+            }
+            if (submittedParts.length !== expectedParts.length) {
+                return false;
+            }
+
+            // Bipartite matching prevents order-dependent misses in Lax Mode (e.g. 2-word swaps vs. unspaced names)
+            const matchSubmittedToExpected = new Array(submittedParts.length).fill(-1);
+            const tryMatch = (expIdx, visitedSubmitted) => {
+                const exp = expectedParts[expIdx];
+                for (let subIdx = 0; subIdx < submittedParts.length; subIdx++) {
+                    if (
+                        visitedSubmitted[subIdx] ||
+                        !this.#matchesPrepared(submittedParts[subIdx], exp, true)
+                    ) {
+                        continue;
+                    }
+                    visitedSubmitted[subIdx] = true;
+                    if (
+                        matchSubmittedToExpected[subIdx] === -1 ||
+                        tryMatch(matchSubmittedToExpected[subIdx], visitedSubmitted)
+                    ) {
+                        matchSubmittedToExpected[subIdx] = expIdx;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            for (let expIdx = 0; expIdx < expectedParts.length; expIdx++) {
+                if (!tryMatch(expIdx, new Array(submittedParts.length).fill(false))) {
+                    return false;
+                }
+            }
+            return true;
         };
 
         let selfResult = null;
@@ -2767,12 +2960,13 @@ class SongArtistMode {
         if (song.length > maxLen) {
             song = song.slice(0, maxLen);
         }
+        this.#songSubmitSeq++;
         if (localOnly) {
             this.#playerHashesSong.set(window.selfName, "local");
             this.#playerAnswersSong.set(window.selfName, song);
         } else {
             this.#submit(this.#hashHeader + this.#songHeader, song);
-            this.#teamSubmit(this.#teamHeader + this.#songHeader, song);
+            this.#teamSubmit(this.#teamHeader + this.#songHeader, song, this.#songSubmitSeq);
         }
         this.#logger.debug("Submitted song", song);
         this.#currentSong = song;
@@ -2805,22 +2999,37 @@ class SongArtistMode {
             // In Strict Mode, re-submitting the same artist with different casing/punctuation replaces the old entry
             targetPos = existingIdx;
         }
+
+        const nextArtists = [...currentArtist];
+        if (targetPos < 0) {
+            nextArtists.push(artist);
+        } else {
+            nextArtists[targetPos] = artist;
+        }
+        const { fitted, skipped } = this.#fitArtistsWithinLimit(nextArtists, maxLen);
+        if (skipped > 0) {
+            window.gameChat?.systemMessage(
+                `S/A Mode: Cannot fit all artists within AMQ's ${MAX_CHAT_LENGTH}-character chat limit.`
+            );
+            this.#updateSubmittedDisplay();
+            return;
+        }
+
+        currentArtist = fitted;
+        const encoded = this.#encodeArtists(currentArtist);
+        this.#artistSubmitSeq++;
         if (localOnly) {
             this.#playerHashesArtist.set(window.selfName, "local");
+            this.#playerAnswersArtist.set(window.selfName, encoded);
         } else {
-            this.#submit(this.#hashHeader + this.#artistHeader, artist);
-            this.#teamSubmit(this.#teamHeader + this.#artistHeader, artist);
+            this.#submit(this.#hashHeader + this.#artistHeader, encoded);
+            this.#teamSubmit(this.#teamHeader + this.#artistHeader, encoded, this.#artistSubmitSeq);
         }
         this.#logger.debug("Submitted artist", artist);
-        if (targetPos < 0) {
-            currentArtist.push(artist);
-        } else {
-            currentArtist[targetPos] = artist;
-        }
         this.#updateSubmittedDisplay();
     };
 
-    #teamSubmit = async (header, value) => {
+    #teamSubmit = async (header, value, seq = null) => {
         if (localOnly || !sendTeamMessages || !window.quiz?.teamMode) {
             return;
         }
@@ -2831,8 +3040,15 @@ class SongArtistMode {
         // Always send early plaintext guesses to team chat only — never fall back to all chat.
         // Wait briefly so the batched public hash arrives before the instant team message.
         const roundId = this.#roundId;
+        const isSong = header === this.#teamHeader + this.#songHeader;
         await this.#wait(TEAM_SUBMIT_DELAY_MS);
-        if (!enableScript || localOnly || this.#roundId !== roundId || this.#answersLocked) {
+        if (
+            !enableScript ||
+            localOnly ||
+            this.#roundId !== roundId ||
+            this.#answersLocked ||
+            (seq !== null && seq !== (isSong ? this.#songSubmitSeq : this.#artistSubmitSeq))
+        ) {
             return;
         }
         this.#sendMessage(this.#signature + header + safeValue, true);
@@ -2877,6 +3093,7 @@ class SongArtistMode {
             this.#artistField.disabled = true;
             this.#artistField.value = currentArtist.join(", ");
         }
+        this.#updateSubmittedDisplay();
     };
 
     #answerReveal = () => {
@@ -3093,7 +3310,7 @@ function setup() {
                 display: flex;
                 flex-wrap: wrap;
                 justify-content: center;
-                gap: 2px 10px;
+                gap: 4px 10px;
                 margin-top: 3px;
                 font-size: 12px;
                 line-height: 1.3;
@@ -3101,9 +3318,46 @@ function setup() {
                 text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
                 pointer-events: none;
             }
+            .sa-submitted-part {
+                display: inline-flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 4px;
+                max-width: 100%;
+            }
             .sa-submitted-part b {
                 color: #9dc8f5;
                 font-weight: 600;
+            }
+            .sa-submitted-chip {
+                display: inline-flex;
+                align-items: center;
+                gap: 3px;
+                max-width: 100%;
+                padding: 1px 5px;
+                border-radius: 3px;
+                background: rgba(0, 0, 0, 0.4);
+                overflow-wrap: anywhere;
+                pointer-events: auto;
+            }
+            .sa-remove-btn {
+                appearance: none;
+                border: none;
+                background: transparent;
+                color: rgba(255, 255, 255, 0.65);
+                font-size: 13px;
+                font-weight: 700;
+                line-height: 1;
+                padding: 0 2px;
+                margin: 0;
+                cursor: pointer;
+                text-shadow: none;
+                pointer-events: auto;
+            }
+            .sa-remove-btn:hover,
+            .sa-remove-btn:focus-visible {
+                color: #ff6b6b;
+                outline: none;
             }
             .sa-scoreboard-fallback-header {
                 font-weight: 600;
