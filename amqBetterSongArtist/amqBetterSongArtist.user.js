@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         AMQ Song Artist Mode v3
 // @namespace    https://github.com/ItzameRL
-// @version      3.1.0
+// @version      3.1.1
 // @description  Makes you able to play song/artist with other people who have this script installed. Includes dropdown (with auto-update) and scoretable.
 // @author       ItzameRL forked from (4Lajf (forked from Zolhungaj))
 // @match        https://*.animemusicquiz.com/*
+// @run-at       document-idle
+// @noframes
 // @grant        none
 // @downloadURL  https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist/amqBetterSongArtist.user.js
 // @updateURL    https://github.com/ItzameRL/amq-scripts/raw/main/amqBetterSongArtist/amqBetterSongArtist.user.js
@@ -13,8 +15,8 @@
 // @copyright    MIT license
 // ==/UserScript==
 
-/* Limits how many songs can be rendered when you type a keyword. Larger number means more lag and requires more computing power. */
-let dropdownListLimit = 50;
+/* Limits how many songs can be rendered when you type a keyword (AMQ's anime dropdown uses 25). Larger number means more lag and requires more computing power. */
+let dropdownListLimit = 25;
 /* Default values used only when no saved settings exist in localStorage ("SASettings").
 0 - Strict Mode: Case-sensitive and special-character-sensitive exact match against AMQ songInfo
 1 - Lax Mode: Case-insensitive match ignoring special characters against AMQ songInfo */
@@ -109,8 +111,8 @@ const ROW_STYLE_PROPS = [
 let enableScript = false,
     playerDataReady = false,
     playerData = {},
-    normalizedTitles = [],
-    normalizedArtists = [],
+    titleCatalog = [],
+    artistCatalog = [],
     cacheFetchPromise = null,
     saScoreboardResizeObserver = null,
     saObservedScoreboardEl = null,
@@ -121,18 +123,19 @@ const saRowCache = new Map();
 
 // listeners
 let quizReadyRigTracker, answerResultsRigTracker, joinLobbyListener, spectateLobbyListener, quizEndTracker;
+let isCoreInitialized = false;
+let isSetupDone = false;
+let loadAttempts = 0;
+const MAX_LOAD_ATTEMPTS = 120; // 60 seconds at 500ms
 
-if (document.getElementById("startPage")) return;
+function getListenerCtor() {
+    return typeof Listener === "function"
+        ? Listener
+        : typeof window.Listener === "function"
+          ? window.Listener
+          : null;
+}
 
-loadSettings();
-
-// Wait until the LOADING... screen is hidden and load script
-let loadInterval = setInterval(() => {
-    if (document.getElementById("loadingScreen").classList.contains("hidden")) {
-        setup();
-        clearInterval(loadInterval);
-    }
-}, 500);
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -180,9 +183,49 @@ function saveSettings() {
     }
 }
 
-// 1-to-1 character normalization for dropdown highlighting
-function normalizeText(str) {
-    return str.replace(/[^a-zA-Z0-9 ]/g, " ").toLowerCase();
+function escapeRegexLiteral(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildAmqSearchPattern(rawInput) {
+    if (typeof rawInput !== "string") {
+        return "";
+    }
+    const queryFn =
+        typeof createAnimeSearchRegexQuery === "function"
+            ? createAnimeSearchRegexQuery
+            : typeof window.createAnimeSearchRegexQuery === "function"
+              ? window.createAnimeSearchRegexQuery
+              : null;
+    if (queryFn) {
+        try {
+            return String(queryFn(rawInput) ?? "").trim();
+        } catch (err) {
+            console.warn("S/A Mode: createAnimeSearchRegexQuery failed, falling back to literal regex.", err);
+        }
+    }
+    return escapeRegexLiteral(rawInput.trim());
+}
+
+function compileAmqSearchRegex(pattern, flags = "i") {
+    if (!pattern) {
+        return null;
+    }
+    try {
+        return new RegExp(pattern, flags);
+    } catch {
+        return null;
+    }
+}
+
+function compareAmqSuggestions(a, b) {
+    if (a.raw.length !== b.raw.length) {
+        return a.raw.length - b.raw.length;
+    }
+    if (a.raw === b.raw) {
+        return 0;
+    }
+    return a.raw < b.raw ? -1 : 1;
 }
 
 // Aggressive normalization for Lax Mode grading (case-insensitive, ignores special chars, spaces, and Latin diacritics)
@@ -214,13 +257,16 @@ function normalizeLaxTwoWordKey(str) {
     return parts.sort().join(" ");
 }
 
-function buildNormalizedCatalog(list) {
+function buildSearchCatalog(list) {
     if (!Array.isArray(list)) {
         return [];
     }
     return list
         .filter((item) => typeof item === "string")
-        .map((raw) => ({ raw, norm: normalizeText(raw) }));
+        .map((raw) => ({
+            raw,
+            noApos: raw.includes("'") ? raw.replace(/'/g, "") : null,
+        }));
 }
 
 function safeParseArray(key) {
@@ -949,6 +995,7 @@ function applyScriptState() {
 
     if (enableScript) {
         writeRigToScoreboard();
+        window.songArtist?.refreshPlayers?.();
         window.songArtist?.syncAnswerBoxDimensions?.();
     }
 }
@@ -969,7 +1016,7 @@ function applyDropdownState() {
         const artistsList = document.querySelector("#artists-list");
         if (songsList) songsList.innerHTML = "";
         if (artistsList) artistsList.innerHTML = "";
-        window.songArtist?.closeAllDropdowns();
+        window.songArtist?.closeSaDropdowns?.();
     }
 }
 
@@ -977,7 +1024,7 @@ function toggleDropdowns() {
     enableDropdowns = !enableDropdowns;
     saveSettings();
     window.gameChat?.systemMessage(
-        enableDropdowns ? "All dropdowns have been ENABLED" : "All dropdowns have been DISABLED"
+        enableDropdowns ? "S/A dropdowns have been ENABLED" : "S/A dropdowns have been DISABLED"
     );
     applyDropdownState();
 }
@@ -1033,12 +1080,12 @@ async function loadAutocompleteCache(force = false) {
     const dateIsFresh = !force && !Number.isNaN(cacheDate) && cacheDate >= Date.now() - CACHE_TTL_MS;
 
     // Skip re-parsing localStorage when catalogs are already loaded in memory and fresh
-    if (dateIsFresh && normalizedTitles.length > 0 && normalizedArtists.length > 0) {
+    if (dateIsFresh && titleCatalog.length > 0 && artistCatalog.length > 0) {
         return {
             refreshed: false,
             ok: true,
-            titlesCount: normalizedTitles.length,
-            artistsCount: normalizedArtists.length,
+            titlesCount: titleCatalog.length,
+            artistsCount: artistCatalog.length,
         };
     }
 
@@ -1046,21 +1093,21 @@ async function loadAutocompleteCache(force = false) {
     const cachedArtists = safeParseArray("artistData");
 
     if (dateIsFresh && cachedTitles !== null && cachedArtists !== null) {
-        normalizedTitles = buildNormalizedCatalog(cachedTitles);
-        normalizedArtists = buildNormalizedCatalog(cachedArtists);
+        titleCatalog = buildSearchCatalog(cachedTitles);
+        artistCatalog = buildSearchCatalog(cachedArtists);
         return {
             refreshed: false,
             ok: true,
-            titlesCount: normalizedTitles.length,
-            artistsCount: normalizedArtists.length,
+            titlesCount: titleCatalog.length,
+            artistsCount: artistCatalog.length,
         };
     }
 
-    if (cachedTitles && normalizedTitles.length === 0) {
-        normalizedTitles = buildNormalizedCatalog(cachedTitles);
+    if (cachedTitles && titleCatalog.length === 0) {
+        titleCatalog = buildSearchCatalog(cachedTitles);
     }
-    if (cachedArtists && normalizedArtists.length === 0) {
-        normalizedArtists = buildNormalizedCatalog(cachedArtists);
+    if (cachedArtists && artistCatalog.length === 0) {
+        artistCatalog = buildSearchCatalog(cachedArtists);
     }
 
     cacheFetchPromise = (async () => {
@@ -1071,7 +1118,7 @@ async function loadAutocompleteCache(force = false) {
             ]);
 
             if (fetchedTitles) {
-                normalizedTitles = buildNormalizedCatalog(fetchedTitles);
+                titleCatalog = buildSearchCatalog(fetchedTitles);
                 try {
                     localStorage.setItem("titleData", JSON.stringify(fetchedTitles));
                 } catch (e) {
@@ -1079,7 +1126,7 @@ async function loadAutocompleteCache(force = false) {
                 }
             }
             if (fetchedArtists) {
-                normalizedArtists = buildNormalizedCatalog(fetchedArtists);
+                artistCatalog = buildSearchCatalog(fetchedArtists);
                 try {
                     localStorage.setItem("artistData", JSON.stringify(fetchedArtists));
                 } catch (e) {
@@ -1097,8 +1144,8 @@ async function loadAutocompleteCache(force = false) {
             return {
                 refreshed: true,
                 ok: Boolean(fetchedTitles && fetchedArtists),
-                titlesCount: normalizedTitles.length,
-                artistsCount: normalizedArtists.length,
+                titlesCount: titleCatalog.length,
+                artistsCount: artistCatalog.length,
             };
         } finally {
             cacheFetchPromise = null;
@@ -1114,7 +1161,7 @@ function showStatusMessage() {
             ? "0 (Strict: case & special chars sensitive)"
             : "1 (Lax: case & special chars insensitive)";
     window.gameChat?.systemMessage(
-        `[S/A v${SCRIPT_VERSION}] Script: ${enableScript ? "ON" : "OFF"} | Dropdowns: ${enableDropdowns ? "ON" : "OFF"} | Mode: ${modeLabel} | Team msgs: ${sendTeamMessages ? "ON" : "OFF"} | Local-only: ${localOnly ? "ON" : "OFF"} | Cache: ${normalizedTitles.length} titles, ${normalizedArtists.length} artists`
+        `[S/A v${SCRIPT_VERSION}] Script: ${enableScript ? "ON" : "OFF"} | Dropdowns: ${enableDropdowns ? "ON" : "OFF"} | Mode: ${modeLabel} | Team msgs: ${sendTeamMessages ? "ON" : "OFF"} | Local-only: ${localOnly ? "ON" : "OFF"} | Cache: ${titleCatalog.length} titles, ${artistCatalog.length} artists`
     );
 }
 
@@ -1122,7 +1169,7 @@ function showHelpMessage() {
     const lines = [
         `[S/A v${SCRIPT_VERSION}] Commands:`,
         `/sa or Alt + T — Toggle S/A mode ON/OFF`,
-        `/sa dd — Toggle autocomplete dropdowns`,
+        `/sa dd — Toggle S/A autocomplete dropdowns`,
         `/sa mode 0|1 — 0: Strict (exact), 1: Lax (ignore case/special chars)`,
         `/sa team — Toggle early live guesses in team chat`,
         `/sa local — Toggle local-only mode (no sa- chat messages sent)`,
@@ -1226,99 +1273,105 @@ async function parseMessage(content) {
     }
 }
 
-new Listener("game chat update", (payload) => {
-    if (!Array.isArray(payload?.messages)) {
+function initListeners() {
+    const ListenerCtor = getListenerCtor();
+    if (!ListenerCtor) {
         return;
     }
-    for (const message of payload.messages) {
-        if (
-            message?.sender === window.selfName &&
-            typeof message.message === "string" &&
-            message.message.trim().startsWith("/")
-        ) {
-            parseMessage(message.message);
+
+    new ListenerCtor("game chat update", (payload) => {
+        if (!Array.isArray(payload?.messages)) {
+            return;
         }
-    }
-}).bindListener();
+        for (const message of payload.messages) {
+            if (
+                message?.sender === window.selfName &&
+                typeof message.message === "string" &&
+                message.message.trim().startsWith("/")
+            ) {
+                parseMessage(message.message);
+            }
+        }
+    }).bindListener();
 
-// Initial setup on quiz start
-quizReadyRigTracker = new Listener("quiz ready", async () => {
-    window.gameChat?.systemMessage('[Alt+T] or "/sa" toggle | Type "/sa help" for all commands');
+    // Initial setup on quiz start
+    quizReadyRigTracker = new ListenerCtor("quiz ready", async () => {
+        window.gameChat?.systemMessage('[Alt+T] or "/sa" toggle | Type "/sa help" for all commands');
 
-    await loadAutocompleteCache(false);
+        await loadAutocompleteCache(false);
 
-    clearPlayerData();
-    clearScoreboard();
-    answerResultsRigTracker.unbindListener();
-    answerResultsRigTracker.bindListener();
-    initialisePlayerData();
-    if (enableScript) {
-        writeRigToScoreboard();
-    }
-});
-
-// Reset data when joining a lobby
-joinLobbyListener = new Listener("Join Game", async (payload) => {
-    await loadAutocompleteCache(false);
-
-    if (payload?.error) {
-        return;
-    }
-    if (payload.inLobby) {
-        answerResultsRigTracker.unbindListener();
         clearPlayerData();
         clearScoreboard();
-    } else {
         answerResultsRigTracker.unbindListener();
         answerResultsRigTracker.bindListener();
+        initialisePlayerData();
+        if (enableScript) {
+            writeRigToScoreboard();
+        }
+    });
+
+    // Reset data when joining a lobby
+    joinLobbyListener = new ListenerCtor("Join Game", async (payload) => {
+        await loadAutocompleteCache(false);
+
+        if (payload?.error) {
+            return;
+        }
+        if (payload.inLobby) {
+            answerResultsRigTracker.unbindListener();
+            clearPlayerData();
+            clearScoreboard();
+        } else {
+            answerResultsRigTracker.unbindListener();
+            answerResultsRigTracker.bindListener();
+            await sleep(500);
+            ensurePlayerData();
+            if (enableScript) {
+                writeRigToScoreboard();
+            }
+        }
+    });
+
+    // Keep the S/A scoreboard synced after AMQ updates the scoreboard on answer reveal
+    answerResultsRigTracker = new ListenerCtor("answer results", async () => {
+        ensurePlayerData();
+        if (!enableScript) {
+            return;
+        }
+        await sleep(100);
+        writeRigToScoreboard();
+    });
+
+    // Reset data when spectating a lobby
+    spectateLobbyListener = new ListenerCtor("Spectate Game", async (payload) => {
+        if (payload?.error) {
+            return;
+        }
+        answerResultsRigTracker.unbindListener();
+        answerResultsRigTracker.bindListener();
+        clearPlayerData();
+        clearScoreboard();
         await sleep(500);
         ensurePlayerData();
         if (enableScript) {
             writeRigToScoreboard();
         }
-    }
-});
+    });
 
-// Keep the S/A scoreboard synced after AMQ updates the scoreboard on answer reveal
-answerResultsRigTracker = new Listener("answer results", async () => {
-    ensurePlayerData();
-    if (!enableScript) {
-        return;
-    }
-    await sleep(100);
-    writeRigToScoreboard();
-});
-
-// Reset data when spectating a lobby
-spectateLobbyListener = new Listener("Spectate Game", async (payload) => {
-    if (payload?.error) {
-        return;
-    }
-    window.songArtist?.resetSession?.();
-    answerResultsRigTracker.unbindListener();
-    answerResultsRigTracker.bindListener();
-    clearPlayerData();
-    clearScoreboard();
-    await sleep(500);
-    ensurePlayerData();
-    if (enableScript) {
+    quizEndTracker = new ListenerCtor("quiz end result", async () => {
+        if (!enableScript) {
+            return;
+        }
+        await sleep(150);
         writeRigToScoreboard();
-    }
-});
+    });
 
-quizEndTracker = new Listener("quiz end result", async () => {
-    if (!enableScript) {
-        return;
-    }
-    await sleep(150);
-    writeRigToScoreboard();
-});
-
-quizReadyRigTracker.bindListener();
-answerResultsRigTracker.bindListener();
-joinLobbyListener.bindListener();
-spectateLobbyListener.bindListener();
-quizEndTracker.bindListener();
+    quizReadyRigTracker.bindListener();
+    answerResultsRigTracker.bindListener();
+    joinLobbyListener.bindListener();
+    spectateLobbyListener.bindListener();
+    quizEndTracker.bindListener();
+}
 
 let currentArtist = [];
 class SongArtistMode {
@@ -1350,6 +1403,7 @@ class SongArtistMode {
     #currentSong = "";
     #roundId = 0;
     #answersLocked = false;
+    #spectating = false;
     #closeSongDropdown = null;
     #closeArtistDropdown = null;
     #closeAnimeDropdown = null;
@@ -1362,48 +1416,69 @@ class SongArtistMode {
     #songField;
     #artistField;
     constructor() {
-        if (window.socket === undefined) {
+        const ListenerCtor = getListenerCtor();
+        if (window.socket === undefined || !ListenerCtor) {
             return;
         }
-        new window.Listener("game chat update", ({ messages } = {}) => this.#handleMessages(messages)).bindListener();
-        new window.Listener("Game Chat Message", (message) => {
+        new ListenerCtor("game chat update", ({ messages } = {}) => this.#handleMessages(messages)).bindListener();
+        new ListenerCtor("Game Chat Message", (message) => {
             if (message) {
                 this.#handleMessages([message]);
             }
         }).bindListener();
-        new window.Listener("answer results", ({ songInfo } = {}) => {
+        new ListenerCtor("answer results", ({ songInfo } = {}) => {
             if (songInfo) {
                 this.#answerResults(songInfo);
             }
         }).bindListener();
-        new window.Listener("guess phase over", this.#autoSubmit).bindListener();
-        new window.Listener("player answers", this.#answerReveal).bindListener();
-        new window.Listener("quiz ready", () => {
+        new ListenerCtor("guess phase over", this.#autoSubmit).bindListener();
+        new ListenerCtor("player answers", this.#answerReveal).bindListener();
+        new ListenerCtor("quiz ready", () => {
             this.resetSession();
             this.#reset();
+            this.#setupPlayers();
         }).bindListener();
-        new window.Listener("Game Starting", () => {
+        new ListenerCtor("Game Starting", (payload) => {
+            if (Array.isArray(payload?.players) && payload.players.length > 0 && window.selfName) {
+                this.#spectating = !payload.players.some((p) => (p?.name ?? p?._name) === window.selfName);
+            }
             this.resetSession();
             this.#reset();
+            this.#setupPlayers(payload);
         }).bindListener();
-        new window.Listener("Join Game", (payload) => {
-            if (!payload?.error) {
-                this.resetSession();
+        new ListenerCtor("Join Game", (payload) => {
+            if (payload?.error) {
+                return;
             }
+            const quizPlayers = payload?.quizState?.players;
+            if (Array.isArray(quizPlayers) && quizPlayers.length > 0 && window.selfName) {
+                this.#spectating = !quizPlayers.some((p) => (p?.name ?? p?._name) === window.selfName);
+            } else {
+                this.#spectating = false;
+            }
+            this.resetSession();
             this.#reset();
-        }).bindListener();
-        new window.Listener("play next song", this.#reset).bindListener();
-        new window.Listener("Game Starting", this.#setupPlayers).bindListener();
-        new window.Listener("Join Game", (payload) => {
-            if (!payload?.error && payload?.quizState?.players) {
-                this.#setupPlayers(payload.quizState);
+            if (!payload?.inLobby) {
+                this.#setupPlayers(payload?.quizState);
             }
         }).bindListener();
+        new ListenerCtor("Spectate Game", (payload) => {
+            if (payload?.error) {
+                return;
+            }
+            this.#spectating = true;
+            this.resetSession();
+            this.#reset();
+            if (!payload?.inLobby) {
+                this.#setupPlayers(payload?.quizState);
+            }
+        }).bindListener();
+        new ListenerCtor("play next song", this.#reset).bindListener();
 
         // Pass a filtered copy instead of mutating payload.messages in place so other listeners keep raw sa- events
-        const oldChatUpdate = window.gameChat._chatUpdateListener;
+        const oldChatUpdate = window.gameChat?._chatUpdateListener;
         if (oldChatUpdate) {
-            window.gameChat._chatUpdateListener = new window.Listener("game chat update", (payload) => {
+            window.gameChat._chatUpdateListener = new ListenerCtor("game chat update", (payload) => {
                 const filteredPayload = this.debug
                     ? payload
                     : {
@@ -1417,9 +1492,9 @@ class SongArtistMode {
                 oldChatUpdate.callback.apply(window.gameChat, [filteredPayload]);
             });
         }
-        const oldGameChatMessage = window.gameChat._newMessageListner;
+        const oldGameChatMessage = window.gameChat?._newMessageListner;
         if (oldGameChatMessage) {
-            window.gameChat._newMessageListner = new window.Listener("Game Chat Message", (payload) => {
+            window.gameChat._newMessageListner = new ListenerCtor("Game Chat Message", (payload) => {
                 if (this.debug || !(typeof payload?.message === "string" && payload.message.startsWith(this.#signature))) {
                     oldGameChatMessage.callback.apply(window.gameChat, [payload]);
                 }
@@ -1429,6 +1504,7 @@ class SongArtistMode {
 
     resetSession = () => {
         this.#sessionId++;
+        this.#playerContainers.clear();
         this.#pendingPointChunks.clear();
         this.#receivedScoreSnapshots.clear();
         this.#lastCompletedBatchBySender.clear();
@@ -1657,14 +1733,23 @@ class SongArtistMode {
         }
     };
 
-    closeAllDropdowns = () => {
+    closeSaDropdowns = () => {
         this.#closeSongDropdown?.();
         this.#closeArtistDropdown?.();
+    };
+
+    closeAllDropdowns = () => {
+        this.closeSaDropdowns();
         this.#closeAnimeDropdown?.();
     };
 
     syncAnswerBoxDimensions = () => {
         this.#syncAnswerBoxDimensions?.();
+    };
+
+    refreshPlayers = () => {
+        this.#syncAllPlayerContainers();
+        this.#applySpectatorLock();
     };
 
     logLevel = (value) => {
@@ -1687,6 +1772,60 @@ class SongArtistMode {
             }
         }
         return { fitted, skipped };
+    };
+
+    #isSelfInQuizPlayers = () => {
+        if (!window.quiz?.players || !window.selfName) {
+            return false;
+        }
+        for (const entryId in window.quiz.players) {
+            if (window.quiz.players[entryId]?._name === window.selfName) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    #isSpectator = () => {
+        if (window.quiz?.isSpectator === true) {
+            this.#spectating = true;
+            return true;
+        }
+        const hasPlayers = Boolean(window.quiz?.players && Object.keys(window.quiz.players).length > 0);
+        if (hasPlayers) {
+            const inPlayers = this.#isSelfInQuizPlayers();
+            this.#spectating = !inPlayers;
+            return !inPlayers;
+        }
+        if (typeof window.quiz?.isSpectator === "boolean") {
+            this.#spectating = window.quiz.isSpectator;
+            return window.quiz.isSpectator;
+        }
+        return this.#spectating;
+    };
+
+    #isInputLocked = () => this.#answersLocked || this.#isSpectator();
+
+    #applySpectatorLock = () => {
+        const isSpec = this.#isSpectator();
+        const locked = this.#answersLocked || isSpec;
+
+        if (isSpec) {
+            this.closeAllDropdowns();
+        }
+        if (this.#songField) {
+            this.#songField.disabled = locked;
+            if (isSpec && !this.#currentSong) {
+                this.#songField.value = "";
+            }
+        }
+        if (this.#artistField) {
+            this.#artistField.disabled = locked;
+            if (isSpec && currentArtist.length === 0) {
+                this.#artistField.value = "";
+            }
+        }
+        this.#updateSubmittedDisplay();
     };
 
     #updateSubmittedDisplay = () => {
@@ -1723,7 +1862,7 @@ class SongArtistMode {
             const chip = document.createElement("span");
             chip.className = "sa-submitted-chip";
             chip.appendChild(document.createTextNode(text));
-            if (!this.#answersLocked) {
+            if (!this.#isInputLocked()) {
                 chip.appendChild(makeRemoveBtn(removeLabel, onRemove));
             }
             return chip;
@@ -1754,7 +1893,7 @@ class SongArtistMode {
     };
 
     #removeSong = () => {
-        if (!enableScript || this.#answersLocked || this.#currentSong === "") {
+        if (!enableScript || this.#isInputLocked() || this.#currentSong === "") {
             return;
         }
         const removedSong = this.#currentSong;
@@ -1778,7 +1917,7 @@ class SongArtistMode {
     };
 
     #removeArtist = (index) => {
-        if (!enableScript || this.#answersLocked || index < 0 || index >= currentArtist.length) {
+        if (!enableScript || this.#isInputLocked() || index < 0 || index >= currentArtist.length) {
             return;
         }
         const [removedArtist] = currentArtist.splice(index, 1);
@@ -1817,54 +1956,122 @@ class SongArtistMode {
         this.#updateSubmittedDisplay();
     };
 
-    #setupPlayers = async ({ players } = {}) => {
-        if (!Array.isArray(players)) {
-            return;
+    #attachAvatarAnswerBoxes = (avatarSlot) => {
+        const animeAnswerContainer = avatarSlot?.$answerContainer?.[0];
+        const innerEl = avatarSlot?.$innerContainer?.[0];
+        if (!animeAnswerContainer || !innerEl) {
+            return false;
         }
+
+        const hasValidRefs =
+            avatarSlot.$songAnswerContainer?.[0]?.isConnected &&
+            avatarSlot.$artistAnswerContainer?.[0]?.isConnected &&
+            innerEl.contains(avatarSlot.$songAnswerContainer[0]) &&
+            innerEl.contains(avatarSlot.$artistAnswerContainer[0]);
+
+        if (hasValidRefs) {
+            avatarSlot.$songAnswerContainer[0].style.display = enableScript ? "" : "none";
+            avatarSlot.$artistAnswerContainer[0].style.display = enableScript ? "" : "none";
+            return true;
+        }
+
+        innerEl.querySelectorAll(".sa-avatar-answer").forEach((el) => el.remove());
+
+        const makeAnswerBox = (topPx) => {
+            const el = animeAnswerContainer.cloneNode(true);
+            el.removeAttribute("id");
+            el.querySelectorAll("[id]").forEach((child) => child.removeAttribute("id"));
+            el.classList.add("sa-avatar-answer", "hide");
+            el.style.top = topPx;
+            el.style.display = enableScript ? "" : "none";
+            const textEl = el.querySelector(".qpAvatarAnswerText");
+            if (textEl) {
+                textEl.textContent = "";
+                textEl.classList.remove("rightAnswer", "wrongAnswer");
+            }
+            innerEl.appendChild(el);
+            const $box = $(el);
+            return { $box, $text: $box.find(".qpAvatarAnswerText") };
+        };
+
+        const songBox = makeAnswerBox("20px");
+        avatarSlot.$songAnswerContainer = songBox.$box;
+        avatarSlot.$songAnswerContainerText = songBox.$text;
+
+        const artistBox = makeAnswerBox("60px");
+        avatarSlot.$artistAnswerContainer = artistBox.$box;
+        avatarSlot.$artistAnswerContainerText = artistBox.$text;
+        return true;
+    };
+
+    #ensurePlayerContainer = (playerName) => {
+        if (!playerName || !window.quiz?.players) {
+            return null;
+        }
+        for (const entryId in window.quiz.players) {
+            const player = window.quiz.players[entryId];
+            if (player?._name === playerName && player.avatarSlot) {
+                if (this.#attachAvatarAnswerBoxes(player.avatarSlot)) {
+                    this.#playerContainers.set(playerName, player.avatarSlot);
+                    return player.avatarSlot;
+                }
+            }
+        }
+        const cached = this.#playerContainers.get(playerName);
+        if (cached?.$innerContainer?.[0]?.isConnected && this.#attachAvatarAnswerBoxes(cached)) {
+            return cached;
+        }
+        this.#playerContainers.delete(playerName);
+        return null;
+    };
+
+    #syncAllPlayerContainers = () => {
+        if (!window.quiz?.players) {
+            return 0;
+        }
+        const liveNames = new Set();
+        for (const entryId in window.quiz.players) {
+            const player = window.quiz.players[entryId];
+            if (player?._name && player.avatarSlot && this.#attachAvatarAnswerBoxes(player.avatarSlot)) {
+                this.#playerContainers.set(player._name, player.avatarSlot);
+                liveNames.add(player._name);
+            }
+        }
+        for (const name of Array.from(this.#playerContainers.keys())) {
+            if (!liveNames.has(name)) {
+                this.#playerContainers.delete(name);
+            }
+        }
+        return liveNames.size;
+    };
+
+    #setupPlayers = async (quizState = null) => {
+        const sessionId = this.#sessionId;
+        const expectedCount = Array.isArray(quizState?.players) ? quizState.players.length : 0;
         let retries = 0;
-        while (!window.quiz?.players && retries < 40) {
+
+        while (retries < 40) {
+            if (this.#sessionId !== sessionId) {
+                return;
+            }
+            const attachedCount = this.#syncAllPlayerContainers();
+            const ready = expectedCount > 0 ? attachedCount >= expectedCount : attachedCount > 0;
+            if (ready) {
+                break;
+            }
             retries++;
             await this.#wait(250);
         }
-        if (!window.quiz?.players) {
+
+        if (this.#sessionId !== sessionId) {
             return;
         }
-        this.#playerContainers.clear();
-        players.forEach(({ gamePlayerId, name }) => {
-            const player = window.quiz.players[gamePlayerId];
-            if (player?.avatarSlot) {
-                this.#playerContainers.set(name, player.avatarSlot);
-            }
-        });
-        this.#playerContainers.forEach((avatarSlot) => {
-            const animeAnswerContainer = avatarSlot.$answerContainer;
-            if (!animeAnswerContainer?.[0] || !avatarSlot.$innerContainer?.[0]) {
-                return;
-            }
-            avatarSlot.$innerContainer[0].querySelectorAll(".sa-avatar-answer").forEach((el) => el.remove());
-
-            const makeAnswerBox = (topPx) => {
-                const el = animeAnswerContainer[0].cloneNode(true);
-                el.classList.add("sa-avatar-answer");
-                el.style.top = topPx;
-                el.style.display = enableScript ? "" : "none";
-                avatarSlot.$innerContainer[0].appendChild(el);
-                const $box = $(el);
-                return { $box, $text: $box.find(".qpAvatarAnswerText") };
-            };
-
-            const songBox = makeAnswerBox("20px");
-            avatarSlot.$songAnswerContainer = songBox.$box;
-            avatarSlot.$songAnswerContainerText = songBox.$text;
-
-            const artistBox = makeAnswerBox("60px");
-            avatarSlot.$artistAnswerContainer = artistBox.$box;
-            avatarSlot.$artistAnswerContainerText = artistBox.$text;
-        });
+        this.#syncAllPlayerContainers();
+        this.#applySpectatorLock();
     };
 
     #autoSubmit = () => {
-        if (!enableScript) {
+        if (!enableScript || this.#isSpectator()) {
             return;
         }
         this.#logger.debug("autoSubmit triggered");
@@ -1880,14 +2087,14 @@ class SongArtistMode {
     };
 
     #showSong = (playerName, song, correct) => {
-        const avatarSlot = this.#playerContainers.get(playerName);
+        const avatarSlot = this.#ensurePlayerContainer(playerName);
         if (avatarSlot) {
             this.#showAnswer(song, correct, avatarSlot.$songAnswerContainer, avatarSlot.$songAnswerContainerText);
         }
     };
 
     #showArtist = (playerName, artist, correct) => {
-        const avatarSlot = this.#playerContainers.get(playerName);
+        const avatarSlot = this.#ensurePlayerContainer(playerName);
         if (avatarSlot) {
             this.#showAnswer(artist, correct, avatarSlot.$artistAnswerContainer, avatarSlot.$artistAnswerContainerText);
         }
@@ -1902,7 +2109,7 @@ class SongArtistMode {
             typeof value === "string" && value.includes(ARTIST_DELIMITER)
                 ? value.split(ARTIST_DELIMITER).join(", ")
                 : value;
-        $text.text(displayValue);
+        $text.text(displayValue ?? "");
         if (correct !== undefined) {
             const classList = $text[0].classList;
             classList.remove("rightAnswer", "wrongAnswer");
@@ -1928,16 +2135,15 @@ class SongArtistMode {
 
         this.#setupAnswerArea();
         this.#syncAnswerBoxDimensions?.();
+        this.#syncAllPlayerContainers();
         this.closeAllDropdowns();
         if (this.#songField) {
-            this.#songField.disabled = false;
             this.#songField.value = "";
         }
         if (this.#artistField) {
-            this.#artistField.disabled = false;
             this.#artistField.value = "";
         }
-        this.#updateSubmittedDisplay();
+        this.#applySpectatorLock();
 
         this.#playerContainers?.forEach((avatarSlot) => {
             for (const [$box, $text] of [
@@ -2095,63 +2301,143 @@ class SongArtistMode {
 
         const getOptionValue = (option) => option?.dataset?.value ?? option?.textContent ?? "";
 
-        const filterCatalog = (catalog, normalizedQuery, limit) => {
-            if (!Array.isArray(catalog) || !normalizedQuery) {
-                return [];
+        const matchesEntry = (entry, testRegex) => {
+            if (testRegex.test(entry.raw)) {
+                return true;
             }
-            const exact = [];
-            const edge = [];
-            const partial = [];
-
-            for (let i = 0; i < catalog.length; i++) {
-                const entry = catalog[i];
-                const norm = entry.norm;
-                if (!norm.includes(normalizedQuery)) {
-                    continue;
-                }
-                if (norm === normalizedQuery) {
-                    exact.push(entry);
-                    if (exact.length >= limit) {
-                        break;
-                    }
-                } else if (exact.length + edge.length < limit) {
-                    if (norm.startsWith(normalizedQuery) || norm.endsWith(normalizedQuery)) {
-                        edge.push(entry);
-                    } else if (exact.length + edge.length + partial.length < limit) {
-                        partial.push(entry);
-                    }
-                }
-            }
-
-            return exact.concat(edge, partial).slice(0, limit);
+            return entry.noApos !== null && testRegex.test(entry.noApos);
         };
 
-        const renderDropdownItems = (matches, listElement, normalizedQuery, onSelect, onHover) => {
+        // Mirrors AmqAwesomeplete's filter, currentSubList narrowing, length-first ASCII sort, and truncate order
+        const filterCatalog = (catalog, rawQuery, limit, prevState) => {
+            if (!Array.isArray(catalog) || !rawQuery) {
+                return { matches: [], pattern: "", testRegex: null, allMatches: null, catalog };
+            }
+            const pattern = buildAmqSearchPattern(rawQuery);
+            const testRegex = compileAmqSearchRegex(pattern, "i");
+            if (!pattern || !testRegex) {
+                return { matches: [], pattern: "", testRegex: null, allMatches: null, catalog };
+            }
+
+            const canNarrow =
+                prevState &&
+                prevState.catalog === catalog &&
+                Array.isArray(prevState.allMatches) &&
+                prevState.testRegex &&
+                prevState.testRegex.test(rawQuery);
+
+            const sourceList = canNarrow ? prevState.allMatches : catalog;
+            const allMatches = [];
+            for (let i = 0; i < sourceList.length; i++) {
+                const entry = sourceList[i];
+                if (matchesEntry(entry, testRegex)) {
+                    allMatches.push(entry);
+                }
+            }
+
+            allMatches.sort(compareAmqSuggestions);
+            return {
+                matches: allMatches.slice(0, limit),
+                pattern,
+                testRegex,
+                allMatches,
+                catalog,
+            };
+        };
+
+        const findMatchRanges = (text, regex) => {
+            const ranges = [];
+            if (!text || !regex) {
+                return ranges;
+            }
+            regex.lastIndex = 0;
+            let match;
+            while ((match = regex.exec(text)) !== null) {
+                const len = match[0].length;
+                if (len === 0) {
+                    regex.lastIndex = match.index + 1;
+                    continue;
+                }
+                ranges.push([match.index, match.index + len]);
+            }
+            return ranges;
+        };
+
+        const mergeRanges = (ranges) => {
+            if (ranges.length <= 1) {
+                return ranges;
+            }
+            const merged = [ranges[0].slice()];
+            for (let i = 1; i < ranges.length; i++) {
+                const prev = merged[merged.length - 1];
+                const curr = ranges[i];
+                if (curr[0] <= prev[1]) {
+                    if (curr[1] > prev[1]) {
+                        prev[1] = curr[1];
+                    }
+                } else {
+                    merged.push(curr.slice());
+                }
+            }
+            return merged;
+        };
+
+        const getHighlightRanges = (entry, testRegex, highlightRegex) => {
+            if (!highlightRegex) {
+                return [];
+            }
+            if (entry.noApos !== null && !testRegex.test(entry.raw)) {
+                const strippedRanges = findMatchRanges(entry.noApos, highlightRegex);
+                if (!strippedRanges.length) {
+                    return [];
+                }
+                const origIndices = [];
+                for (let i = 0; i < entry.raw.length; i++) {
+                    if (entry.raw[i] !== "'") {
+                        origIndices.push(i);
+                    }
+                }
+                const mapped = [];
+                for (const [start, end] of strippedRanges) {
+                    if (start < origIndices.length && end - 1 < origIndices.length) {
+                        mapped.push([origIndices[start], origIndices[end - 1] + 1]);
+                    }
+                }
+                return mergeRanges(mapped);
+            }
+            return mergeRanges(findMatchRanges(entry.raw, highlightRegex));
+        };
+
+        const renderDropdownItems = (matches, listElement, testRegex, highlightRegex, onSelect, onHover) => {
             listElement.innerHTML = "";
             if (!matches.length) {
                 return [];
             }
             const fragment = document.createDocumentFragment();
-            const qLen = normalizedQuery.length;
 
             for (let i = 0; i < matches.length; i++) {
-                const { raw, norm } = matches[i];
+                const entry = matches[i];
+                const { raw } = entry;
                 const li = document.createElement("li");
                 li.className = "sa-dropdown-item";
                 li.tabIndex = -1;
                 li.dataset.value = raw;
 
-                const matchIndex = norm.indexOf(normalizedQuery);
-                if (matchIndex >= 0 && matchIndex + qLen <= raw.length && qLen > 0) {
-                    if (matchIndex > 0) {
-                        li.appendChild(document.createTextNode(raw.slice(0, matchIndex)));
+                const ranges = getHighlightRanges(entry, testRegex, highlightRegex);
+                if (ranges.length > 0) {
+                    let cursor = 0;
+                    for (const [start, end] of ranges) {
+                        if (start > cursor) {
+                            li.appendChild(document.createTextNode(raw.slice(cursor, start)));
+                        }
+                        const bold = document.createElement("b");
+                        bold.className = "sa-dropdown-match";
+                        bold.textContent = raw.slice(start, end);
+                        li.appendChild(bold);
+                        cursor = end;
                     }
-                    const bold = document.createElement("b");
-                    bold.className = "sa-dropdown-match";
-                    bold.textContent = raw.slice(matchIndex, matchIndex + qLen);
-                    li.appendChild(bold);
-                    if (matchIndex + qLen < raw.length) {
-                        li.appendChild(document.createTextNode(raw.slice(matchIndex + qLen)));
+                    if (cursor < raw.length) {
+                        li.appendChild(document.createTextNode(raw.slice(cursor)));
                     }
                 } else {
                     li.textContent = raw;
@@ -2174,6 +2460,7 @@ class SongArtistMode {
             let lastInteraction = null;
             let items = [];
             let debounceTimer = null;
+            let filterState = null;
 
             const close = () => {
                 clearTimeout(debounceTimer);
@@ -2182,27 +2469,44 @@ class SongArtistMode {
                 items = [];
                 focusIndex = -1;
                 lastInteraction = null;
+                filterState = null;
             };
+
+            input.addEventListener("focus", () => {
+                if (this.#isInputLocked()) {
+                    this.#applySpectatorLock();
+                    input.blur();
+                }
+            });
 
             input.addEventListener("input", () => {
                 clearTimeout(debounceTimer);
+                if (this.#isInputLocked()) {
+                    close();
+                    this.#applySpectatorLock();
+                    return;
+                }
                 if (!enableDropdowns || !input.value) {
                     close();
                     return;
                 }
                 debounceTimer = setTimeout(() => {
-                    if (!enableDropdowns || !input.value) {
+                    if (this.#isInputLocked() || !enableDropdowns || !input.value) {
                         close();
                         return;
                     }
-                    const query = normalizeText(input.value).trim();
-                    const matches = filterCatalog(getCatalog(), query, dropdownListLimit);
+                    const result = filterCatalog(getCatalog(), input.value, dropdownListLimit, filterState);
+                    filterState = result;
+                    const highlightRegex = result.matches.length
+                        ? compileAmqSearchRegex(result.pattern, "gi")
+                        : null;
                     focusIndex = -1;
                     lastInteraction = null;
                     items = renderDropdownItems(
-                        matches,
+                        result.matches,
                         list,
-                        query,
+                        result.testRegex,
+                        highlightRegex,
                         (val) => {
                             input.value = val;
                             close();
@@ -2216,6 +2520,14 @@ class SongArtistMode {
             });
 
             wrapper.addEventListener("keydown", (e) => {
+                if (e.key === "Escape") {
+                    close();
+                    return;
+                }
+                if (this.#isInputLocked()) {
+                    this.#applySpectatorLock();
+                    return;
+                }
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                     if (!enableDropdowns || !items.length) {
                         return;
@@ -2241,8 +2553,6 @@ class SongArtistMode {
                     }
                     close();
                     onEnter(input);
-                } else if (e.key === "Escape") {
-                    close();
                 } else if (e.key === "Tab" && !e.shiftKey) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -2265,7 +2575,7 @@ class SongArtistMode {
 
         this.#closeSongDropdown = bindDropdown({
             ...songSection,
-            getCatalog: () => normalizedTitles,
+            getCatalog: () => titleCatalog,
             onEnter: (input) => {
                 if (input.value.trim() !== "") {
                     this.#submitSong(input.value);
@@ -2277,7 +2587,7 @@ class SongArtistMode {
 
         this.#closeArtistDropdown = bindDropdown({
             ...artistSection,
-            getCatalog: () => normalizedArtists,
+            getCatalog: () => artistCatalog,
             onEnter: (input) => {
                 if (input.value.trim() !== "") {
                     this.#submitArtist(input.value, -1);
@@ -2417,7 +2727,6 @@ class SongArtistMode {
         const closeAnimeDropdown = () => {
             lastAnimeInteraction = null;
             const candidates = getAnimeDropdownCandidates();
-            candidates.forEach((list) => list.classList.add("sa-anime-dropdown"));
             if (!animeInputElement) {
                 return;
             }
@@ -2459,12 +2768,8 @@ class SongArtistMode {
         };
 
         if (animeInputElement) {
-            getAnimeDropdownCandidates().forEach((list) => list.classList.add("sa-anime-dropdown"));
             animeInputElement.addEventListener("input", () => {
                 lastAnimeInteraction = null;
-                if (!enableDropdowns) {
-                    closeAnimeDropdown();
-                }
             });
             animeInputElement.addEventListener(
                 "keydown",
@@ -2478,7 +2783,7 @@ class SongArtistMode {
         }
 
         answerInput.addEventListener("mouseover", (e) => {
-            if (!enableScript || !enableDropdowns) {
+            if (!enableScript) {
                 return;
             }
             const li = e.target instanceof Element ? e.target.closest("li") : null;
@@ -2494,18 +2799,7 @@ class SongArtistMode {
         answerInput.addEventListener(
             "keydown",
             (e) => {
-                if (!enableDropdowns && e.target === animeInputElement) {
-                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        return;
-                    }
-                    if (e.key === "Enter") {
-                        closeAnimeDropdown();
-                    }
-                }
-
-                if (!enableScript || e.key !== "Tab" || e.shiftKey) {
+                if (!enableScript || this.#isInputLocked() || e.key !== "Tab" || e.shiftKey) {
                     return;
                 }
                 e.preventDefault();
@@ -2514,22 +2808,20 @@ class SongArtistMode {
                     return;
                 }
 
-                if (enableDropdowns) {
-                    const match = getVisibleAnimeOption();
-                    if (match) {
-                        const optionText = match.option.textContent.trim();
-                        const prevValue = animeInputElement.value;
+                const match = getVisibleAnimeOption();
+                if (match) {
+                    const optionText = match.option.textContent.trim();
+                    const prevValue = animeInputElement.value;
+                    match.option.dispatchEvent(
+                        new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1 })
+                    );
+                    if (isListOpen(match.list) && animeInputElement.value === prevValue) {
                         match.option.dispatchEvent(
-                            new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, buttons: 1 })
+                            new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, buttons: 1 })
                         );
-                        if (isListOpen(match.list) && animeInputElement.value === prevValue) {
-                            match.option.dispatchEvent(
-                                new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, buttons: 1 })
-                            );
-                        }
-                        if (isListOpen(match.list) && optionText && animeInputElement.value !== optionText) {
-                            animeInputElement.value = optionText;
-                        }
+                    }
+                    if (isListOpen(match.list) && optionText && animeInputElement.value !== optionText) {
+                        animeInputElement.value = optionText;
                     }
                 }
 
@@ -2952,6 +3244,9 @@ class SongArtistMode {
     };
 
     #submitSong = (song) => {
+        if (this.#isInputLocked()) {
+            return;
+        }
         song = song.trim();
         if (!song) {
             return;
@@ -2974,6 +3269,9 @@ class SongArtistMode {
     };
 
     #submitArtist = (artist, pos) => {
+        if (this.#isInputLocked()) {
+            return;
+        }
         artist = artist.trim();
         if (!artist) {
             return;
@@ -3045,6 +3343,7 @@ class SongArtistMode {
         if (
             !enableScript ||
             localOnly ||
+            this.#isSpectator() ||
             this.#roundId !== roundId ||
             this.#answersLocked ||
             (seq !== null && seq !== (isSong ? this.#songSubmitSeq : this.#artistSubmitSeq))
@@ -3107,6 +3406,10 @@ class SongArtistMode {
         this.#answersLocked = true;
         this.#lockAnswers();
 
+        if (this.#isSpectator()) {
+            return;
+        }
+
         if (localOnly) {
             if (this.#currentSong !== "") {
                 this.#playerHashesSongLocked.set(window.selfName, "local");
@@ -3163,15 +3466,37 @@ class SongArtistMode {
     };
 }
 
-window.songArtist = new SongArtistMode();
-
-AMQ_addScriptData({
-    name: " AMQ Better Song Artist Mode",
-    author: "4Lajf (forked from Zolhungaj)",
-    description: `Makes you able to play song/artist with other people who have this script installed. Includes dropdown (with auto-update) and scoretable.`,
-});
+function initCore() {
+    if (isCoreInitialized) {
+        return;
+    }
+    const ListenerCtor = getListenerCtor();
+    if (!ListenerCtor || !window.gameChat || !window.socket) {
+        return;
+    }
+    isCoreInitialized = true;
+    if (!window.songArtist) {
+        window.songArtist = new SongArtistMode();
+    }
+    initListeners();
+}
 
 function setup() {
+    if (isSetupDone) {
+        return;
+    }
+    isSetupDone = true;
+
+    initCore();
+
+    if (typeof AMQ_addScriptData === "function") {
+        AMQ_addScriptData({
+            name: " AMQ Better Song Artist Mode",
+            author: "4Lajf (forked from Zolhungaj)",
+            description: `Makes you able to play song/artist with other people who have this script installed. Includes dropdown (with auto-update) and scoretable.`,
+        });
+    }
+
     document.addEventListener("keydown", toggleScript);
     window.addEventListener("resize", scheduleSaScoreboardPosition);
     applyDropdownState();
@@ -3179,10 +3504,7 @@ function setup() {
     // CSS stuff
     AMQ_addStyle(`
             body.sa-dropdowns-disabled #songs-list,
-            body.sa-dropdowns-disabled #artists-list,
-            body.sa-dropdowns-disabled .sa-anime-dropdown,
-            body.sa-dropdowns-disabled #qpAnswerInputContainer .awesomplete > ul,
-            body.sa-dropdowns-disabled #qpAnswerInputContainer ul:not(#songs-list):not(#artists-list) {
+            body.sa-dropdowns-disabled #artists-list {
                 display: none !important;
             }
             .sa-dropdown-list,
@@ -3381,3 +3703,38 @@ function setup() {
             .offset4 { margin-left: 80px; }
         `);
 }
+
+function startScript() {
+    if (document.getElementById("startPage")) {
+        return;
+    }
+
+    loadSettings();
+    initCore();
+
+    const loadingScreen = document.getElementById("loadingScreen");
+    if (loadingScreen && loadingScreen.classList.contains("hidden") && isCoreInitialized) {
+        setup();
+        return;
+    }
+
+    // Wait until AMQ globals and #loadingScreen are ready before initializing UI/listeners
+    const loadInterval = setInterval(() => {
+        if (document.getElementById("startPage")) {
+            clearInterval(loadInterval);
+            return;
+        }
+        initCore();
+        const screen = document.getElementById("loadingScreen");
+        if (screen && screen.classList.contains("hidden") && isCoreInitialized) {
+            clearInterval(loadInterval);
+            setup();
+            return;
+        }
+        if (++loadAttempts >= MAX_LOAD_ATTEMPTS) {
+            clearInterval(loadInterval);
+        }
+    }, 500);
+}
+
+startScript();
